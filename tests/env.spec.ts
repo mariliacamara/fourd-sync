@@ -48,12 +48,14 @@ describe('parseEnv', () => {
       .toThrow('APP_TIMEZONE')
   })
 
-  it('never puts secret values in the error message', () => {
-    const secret = 'postgresql-but-not-a-url-s3cr3t'
+  it('never puts the invalid value in the error message', () => {
+    // Valor de teste, não é segredo. Com baixa entropia de propósito, para
+    // não ser confundido com uma credencial pelos scanners.
+    const value = 'invalid-database-value'
 
-    expect(() => parseEnv({ ...valid, DATABASE_URL: secret }))
+    expect(() => parseEnv({ ...valid, DATABASE_URL: value }))
       .toThrow(expect.objectContaining({
-        message: expect.not.stringContaining(secret)
+        message: expect.not.stringContaining(value)
       }))
   })
 })
