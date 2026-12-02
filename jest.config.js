@@ -1,0 +1,21 @@
+import { defineConfig } from 'jest'
+
+export default defineConfig({
+  setupFiles: ['<rootDir>/tests/env.ts'],
+  setupFilesAfterEnv: ['<rootDir>/tests/setup.ts'],
+  collectCoverageFrom: [],
+  coverageThreshold: {
+    global: {
+      branches: 100,
+      functions: 100,
+      lines: 100,
+      statements: 100
+    }
+  },
+  transform: {
+    '^.+\\.(t|j)sx?$': '@swc/jest'
+  },
+  moduleNameMapper: {
+    '^((?:\\.{1,2}/.*)\\.js|#/.+)$': '$1'
+  }
+})

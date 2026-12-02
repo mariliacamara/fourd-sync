@@ -12,3 +12,5 @@ tsconfig.tsbuildinfo
 
 .env*
 !.env.example
+
+src/generated
