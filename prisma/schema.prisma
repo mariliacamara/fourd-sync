@@ -1,4 +1,9 @@
-// Os modelos entram no PR 2. Nomes de tabelas e colunas sempre em inglês.
+// Nomes de tabelas e colunas sempre em inglês (snake_case no banco).
+// Toda tabela de negócio tem store_id, para o serviço poder servir outras
+// lojas sem migração (especificação, secção 1).
+//
+// Restrições que o Prisma não declara (índice parcial e CHECKs) ficam no SQL
+// da migration inicial, com comentário.
 
 generator client {
   provider     = "prisma-client"
@@ -8,4 +13,510 @@ generator client {
 
 datasource db {
   provider = "postgresql"
+}
+
+// ─── Enums ──────────────────────────────────────────────────────────────────
+
+enum SourceKind {
+  own_inventory // 4DCare da própria farmácia (um por loja)
+  supplier
+
+  @@map("source_kind")
+}
+
+enum StockMode {
+  file // quantidade lida do arquivo
+  fixed // valor fixo definido pela farmácia (ex.: 50)
+
+  @@map("stock_mode")
+}
+
+enum ImportChannel {
+  upload
+  email
+
+  @@map("import_channel")
+}
+
+enum ImportStatus {
+  received
+  parsing
+  parsed
+  needs_review
+  applied
+  rejected
+  failed
+  undone
+
+  @@map("import_status")
+}
+
+enum ImportRowOutcome {
+  created
+  price_changed
+  stock_changed
+  skipped
+  error
+
+  @@map("import_row_outcome")
+}
+
+enum WooStatus {
+  publish
+  draft
+  pending
+  private
+  trash
+
+  @@map("woo_status")
+}
+
+enum ProductType {
+  simple
+  variable
+  variation
+
+  @@map("product_type")
+}
+
+// Campos que o serviço escreve no site. Também usados para travar campos.
+enum ProductField {
+  price
+  stock
+  tax_rate
+  availability
+
+  @@map("product_field")
+}
+
+// De onde veio a mudança.
+enum ChangeScope {
+  site // valor aplicado no WooCommerce
+  source // oferta de um fornecedor (preço ou stock dele)
+
+  @@map("change_scope")
+}
+
+enum ActorOrigin {
+  system
+  panel
+  mcp // "via Claude"
+  webhook
+
+  @@map("actor_origin")
+}
+
+enum OrderLaunchStatus {
+  launched
+  unmarked // desmarcada
+  voided // anulada no 4DCare
+
+  @@map("order_launch_status")
+}
+
+enum UserRole {
+  admin // suporte
+  manager // gestor da farmácia
+  counter // balcão
+  catalog // publica produtos novos (MCP)
+  read_only
+
+  @@map("user_role")
+}
+
+enum NotificationMode {
+  immediate
+  daily_digest
+
+  @@map("notification_mode")
+}
+
+// ─── Lojas e configuração ──────────────────────────────────────────────────
+
+model Store {
+  id                   String   @id @default(uuid(7)) @db.Uuid
+  name                 String
+  wooBaseUrl           String   @map("woo_base_url")
+  // Credenciais cifradas com AES-256-GCM (ENCRYPTION_KEY). Nunca em claro.
+  wooConsumerKeyEnc    String?  @map("woo_consumer_key_enc")
+  wooConsumerSecretEnc String?  @map("woo_consumer_secret_enc")
+  wooWebhookSecretEnc  String?  @map("woo_webhook_secret_enc")
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt            DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  settings      StoreSettings?
+  sources       Source[]
+  products      Product[]
+  sourceOffers  SourceOffer[]
+  imports       Import[]
+  importRows    ImportRow[]
+  changes       ProductChange[]
+  orderLaunches OrderLaunch[]
+  launchLines   OrderLaunchLine[]
+  users         User[]
+  auditLog      AuditLog[]
+
+  @@map("stores")
+}
+
+// Uma linha por loja: regras de aplicação automática, reserva e avisos.
+model StoreSettings {
+  storeId              String           @id @map("store_id") @db.Uuid
+  // Modo de teste: lê, calcula e avisa, mas não aplica no site.
+  simulationMode       Boolean          @default(true) @map("simulation_mode")
+  // Unidades do stock da farmácia que nunca vão para o site.
+  reserveUnits         Int              @default(1) @map("reserve_units")
+  // Limites da aplicação automática (frações: 0.2 = 20%).
+  maxPriceChangedRatio Decimal          @default(0.2) @map("max_price_changed_ratio") @db.Decimal(5, 4)
+  maxPriceVariation    Decimal          @default(0.3) @map("max_price_variation") @db.Decimal(5, 4)
+  maxUnreadRatio       Decimal          @default(0.02) @map("max_unread_ratio") @db.Decimal(5, 4)
+  // Encomenda paga e não lançada: avisar depois de N horas.
+  launchAlertHours     Int              @default(24) @map("launch_alert_hours")
+  notificationMode     NotificationMode @default(immediate) @map("notification_mode")
+  notificationEmails   String[]         @default([]) @map("notification_emails")
+  updatedAt            DateTime         @updatedAt @map("updated_at") @db.Timestamptz
+
+  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@map("store_settings")
+}
+
+// ─── Fornecedores e ofertas ────────────────────────────────────────────────
+
+model Source {
+  id             String     @id @default(uuid(7)) @db.Uuid
+  storeId        String     @map("store_id") @db.Uuid
+  name           String
+  kind           SourceKind
+  // Menor número = mais acima na lista = preferido.
+  priority       Int
+  active         Boolean    @default(true)
+  parserKey      String     @map("parser_key")
+  allowedSenders String[]   @default([]) @map("allowed_senders")
+  stockMode      StockMode  @default(file) @map("stock_mode")
+  fixedStock     Int?       @map("fixed_stock")
+  maxAgeHours    Int        @map("max_age_hours")
+  // Existem mas ficam vazios no MVP (preço como vem no arquivo).
+  markup         Decimal?   @db.Decimal(5, 4)
+  leadTimeDays   Int?       @map("lead_time_days")
+  createdAt      DateTime   @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime   @updatedAt @map("updated_at") @db.Timestamptz
+
+  store       Store             @relation(fields: [storeId], references: [id])
+  offers      SourceOffer[]
+  imports     Import[]
+  preferredBy Product[]         @relation("PreferredSource")
+  selectedFor Product[]         @relation("SelectedSource")
+  changes     ProductChange[]
+  launchLines OrderLaunchLine[]
+
+  @@unique([storeId, name])
+  @@index([storeId, priority])
+  @@map("sources")
+}
+
+model Product {
+  id                String         @id @default(uuid(7)) @db.Uuid
+  storeId           String         @map("store_id") @db.Uuid
+  // Código de 7 dígitos que liga arquivos e site. Vazio só no produto pai
+  // de um produto com variações, que no Woo pode não ter SKU.
+  sku               String?
+  name              String?
+  type              ProductType    @default(simple)
+  parentId          String?        @map("parent_id") @db.Uuid
+  wooProductId      BigInt?        @map("woo_product_id")
+  // null = ainda não existe no WooCommerce ("Novo · fora do site").
+  wooStatus         WooStatus?     @map("woo_status")
+  wooDateModified   DateTime?      @map("woo_date_modified") @db.Timestamptz
+  // false = "Não vender online": lido nos arquivos, nunca publicado.
+  sellOnline        Boolean        @default(true) @map("sell_online")
+  // Preço fixado à mão: a seleção não mexe no preço.
+  manualPrice       Decimal?       @map("manual_price") @db.Decimal(10, 2)
+  lockedFields      ProductField[] @default([]) @map("locked_fields")
+  // Fonte escolhida à mão para este produto (passa à frente da ordem).
+  preferredSourceId String?        @map("preferred_source_id") @db.Uuid
+  // Resultado da última seleção (o que está ou deve estar no site).
+  selectedSourceId  String?        @map("selected_source_id") @db.Uuid
+  price             Decimal?       @db.Decimal(10, 2)
+  stock             Int?
+  taxRate           Decimal?       @map("tax_rate") @db.Decimal(5, 2)
+  syncedAt          DateTime?      @map("synced_at") @db.Timestamptz
+  createdAt         DateTime       @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime       @updatedAt @map("updated_at") @db.Timestamptz
+
+  store           Store             @relation(fields: [storeId], references: [id])
+  parent          Product?          @relation("Variations", fields: [parentId], references: [id])
+  variations      Product[]         @relation("Variations")
+  preferredSource Source?           @relation("PreferredSource", fields: [preferredSourceId], references: [id], onDelete: SetNull)
+  selectedSource  Source?           @relation("SelectedSource", fields: [selectedSourceId], references: [id], onDelete: SetNull)
+  offers          SourceOffer[]
+  changes         ProductChange[]
+  launchLines     OrderLaunchLine[]
+
+  @@unique([storeId, sku])
+  @@unique([storeId, wooProductId])
+  @@index([parentId])
+  @@index([preferredSourceId])
+  @@index([selectedSourceId])
+  @@map("products")
+}
+
+// Preço e stock de uma fonte para um produto, segundo o último arquivo aplicado.
+model SourceOffer {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  storeId      String   @map("store_id") @db.Uuid
+  sourceId     String   @map("source_id") @db.Uuid
+  productId    String   @map("product_id") @db.Uuid
+  price        Decimal  @db.Decimal(10, 2)
+  stock        Int
+  stockIsFixed Boolean  @default(false) @map("stock_is_fixed")
+  taxRate      Decimal? @map("tax_rate") @db.Decimal(5, 2)
+  importId     String   @map("import_id") @db.Uuid
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  store   Store   @relation(fields: [storeId], references: [id])
+  source  Source  @relation(fields: [sourceId], references: [id])
+  product Product @relation(fields: [productId], references: [id])
+  import  Import  @relation(fields: [importId], references: [id])
+
+  @@unique([sourceId, productId])
+  @@index([storeId])
+  @@index([productId])
+  @@index([importId])
+  @@map("source_offers")
+}
+
+// ─── Importação de arquivos ────────────────────────────────────────────────
+
+model Import {
+  id                String        @id @default(uuid(7)) @db.Uuid
+  storeId           String        @map("store_id") @db.Uuid
+  sourceId          String        @map("source_id") @db.Uuid
+  channel           ImportChannel
+  fileName          String        @map("file_name")
+  sha256            String        @db.Char(64)
+  // Data do próprio arquivo, quando o leitor a encontra. Um arquivo mais
+  // antigo que o último aplicado da mesma fonte não sobrescreve nada.
+  fileDate          DateTime?     @map("file_date") @db.Timestamptz
+  uploadedById      String?       @map("uploaded_by_id") @db.Uuid
+  senderEmail       String?       @map("sender_email")
+  status            ImportStatus  @default(received)
+  reviewReason      String?       @map("review_reason")
+  errorMessage      String?       @map("error_message")
+  totalRows         Int           @default(0) @map("total_rows")
+  processedRows     Int           @default(0) @map("processed_rows")
+  createdCount      Int           @default(0) @map("created_count")
+  priceChangedCount Int           @default(0) @map("price_changed_count")
+  stockChangedCount Int           @default(0) @map("stock_changed_count")
+  skippedCount      Int           @default(0) @map("skipped_count")
+  errorCount        Int           @default(0) @map("error_count")
+  unchangedCount    Int           @default(0) @map("unchanged_count")
+  startedAt         DateTime?     @map("started_at") @db.Timestamptz
+  finishedAt        DateTime?     @map("finished_at") @db.Timestamptz
+  appliedAt         DateTime?     @map("applied_at") @db.Timestamptz
+  reviewedById      String?       @map("reviewed_by_id") @db.Uuid
+  undoneAt          DateTime?     @map("undone_at") @db.Timestamptz
+  undoneById        String?       @map("undone_by_id") @db.Uuid
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime      @updatedAt @map("updated_at") @db.Timestamptz
+
+  store      Store           @relation(fields: [storeId], references: [id])
+  source     Source          @relation(fields: [sourceId], references: [id])
+  uploadedBy User?           @relation("ImportUploadedBy", fields: [uploadedById], references: [id], onDelete: SetNull)
+  reviewedBy User?           @relation("ImportReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
+  undoneBy   User?           @relation("ImportUndoneBy", fields: [undoneById], references: [id], onDelete: SetNull)
+  rows       ImportRow[]
+  offers     SourceOffer[]
+  changes    ProductChange[]
+
+  // O mesmo arquivo duas vezes para a mesma fonte é ignorado.
+  @@unique([sourceId, sha256])
+  @@index([storeId, status])
+  @@index([storeId, createdAt])
+  @@index([uploadedById])
+  @@index([reviewedById])
+  @@index([undoneById])
+  @@map("imports")
+}
+
+// Só as linhas com resultado; "sem mudança" fica no contador do import.
+model ImportRow {
+  id         BigInt           @id @default(autoincrement())
+  storeId    String           @map("store_id") @db.Uuid
+  importId   String           @map("import_id") @db.Uuid
+  lineNumber Int              @map("line_number")
+  sku        String?
+  readPrice  Decimal?         @map("read_price") @db.Decimal(10, 2)
+  readStock  Int?             @map("read_stock")
+  readTax    Decimal?         @map("read_tax") @db.Decimal(5, 2)
+  outcome    ImportRowOutcome
+  // Valores da fonte (não do site) antes e depois desta linha.
+  before     Json?
+  after      Json?
+  message    String?
+  // Texto original, só nas linhas que não foi possível ler.
+  rawLine    String?          @map("raw_line")
+  createdAt  DateTime         @default(now()) @map("created_at") @db.Timestamptz
+
+  store  Store  @relation(fields: [storeId], references: [id])
+  import Import @relation(fields: [importId], references: [id], onDelete: Cascade)
+
+  @@unique([importId, lineNumber])
+  @@index([storeId, createdAt])
+  @@map("import_rows")
+}
+
+// ─── Histórico ─────────────────────────────────────────────────────────────
+
+// Retenção: preço e IVA 12 meses; stock e disponibilidade 30 dias.
+// Disponibilidade é gravada como 1 (disponível) ou 0.
+model ProductChange {
+  id           BigInt       @id @default(autoincrement())
+  storeId      String       @map("store_id") @db.Uuid
+  productId    String       @map("product_id") @db.Uuid
+  scope        ChangeScope
+  field        ProductField
+  // Fonte da oferta (scope = source) ou fonte selecionada (scope = site).
+  sourceId     String?      @map("source_id") @db.Uuid
+  importId     String?      @map("import_id") @db.Uuid
+  oldValue     Decimal?     @map("old_value") @db.Decimal(12, 2)
+  newValue     Decimal?     @map("new_value") @db.Decimal(12, 2)
+  // Valor que veio da fonte e valor que foi para o site (ex.: stock menos a
+  // unidade de reserva).
+  sourceValue  Decimal?     @map("source_value") @db.Decimal(12, 2)
+  appliedValue Decimal?     @map("applied_value") @db.Decimal(12, 2)
+  stockIsFixed Boolean      @default(false) @map("stock_is_fixed")
+  origin       ActorOrigin  @default(system)
+  changedById  String?      @map("changed_by_id") @db.Uuid
+  createdAt    DateTime     @default(now()) @map("created_at") @db.Timestamptz
+
+  store     Store   @relation(fields: [storeId], references: [id])
+  product   Product @relation(fields: [productId], references: [id])
+  source    Source? @relation(fields: [sourceId], references: [id], onDelete: SetNull)
+  import    Import? @relation(fields: [importId], references: [id], onDelete: SetNull)
+  changedBy User?   @relation(fields: [changedById], references: [id], onDelete: SetNull)
+
+  @@index([productId, field, createdAt])
+  @@index([storeId, field, createdAt])
+  @@index([sourceId])
+  @@index([importId])
+  @@index([changedById])
+  @@map("product_changes")
+}
+
+// ─── Encomendas ────────────────────────────────────────────────────────────
+
+// Foto financeira do lançamento no 4DCare, sem dados pessoais (RGPD).
+// Retenção: 12 meses.
+model OrderLaunch {
+  id                 String            @id @default(uuid(7)) @db.Uuid
+  storeId            String            @map("store_id") @db.Uuid
+  wooOrderId         BigInt            @map("woo_order_id")
+  wooOrderNumber     String            @map("woo_order_number")
+  paidAt             DateTime          @map("paid_at") @db.Timestamptz
+  launchedById       String?           @map("launched_by_id") @db.Uuid
+  launchedAt         DateTime          @default(now()) @map("launched_at") @db.Timestamptz
+  documentRef        String?           @map("document_ref")
+  status             OrderLaunchStatus @default(launched)
+  statusReason       String?           @map("status_reason")
+  statusChangedAt    DateTime?         @map("status_changed_at") @db.Timestamptz
+  currency           String            @default("EUR") @db.Char(3)
+  itemsSourceTotal   Decimal           @map("items_source_total") @db.Decimal(10, 2)
+  promotionsTotal    Decimal           @default(0) @map("promotions_total") @db.Decimal(10, 2)
+  couponsTotal       Decimal           @default(0) @map("coupons_total") @db.Decimal(10, 2)
+  couponCodes        String[]          @default([]) @map("coupon_codes")
+  cartDiscountsTotal Decimal           @default(0) @map("cart_discounts_total") @db.Decimal(10, 2)
+  shippingTotal      Decimal           @default(0) @map("shipping_total") @db.Decimal(10, 2)
+  totalPaid          Decimal           @map("total_paid") @db.Decimal(10, 2)
+  createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime          @updatedAt @map("updated_at") @db.Timestamptz
+
+  store      Store             @relation(fields: [storeId], references: [id])
+  launchedBy User?             @relation(fields: [launchedById], references: [id], onDelete: SetNull)
+  lines      OrderLaunchLine[]
+
+  @@unique([storeId, wooOrderId])
+  @@index([storeId, launchedAt])
+  @@index([launchedById])
+  @@map("order_launches")
+}
+
+model OrderLaunchLine {
+  id                String   @id @default(uuid(7)) @db.Uuid
+  storeId           String   @map("store_id") @db.Uuid
+  orderLaunchId     String   @map("order_launch_id") @db.Uuid
+  productId         String?  @map("product_id") @db.Uuid
+  sku               String?
+  quantity          Int
+  sourceId          String?  @map("source_id") @db.Uuid
+  sourcePrice       Decimal? @map("source_price") @db.Decimal(10, 2)
+  sitePrice         Decimal  @map("site_price") @db.Decimal(10, 2)
+  promotionDiscount Decimal  @default(0) @map("promotion_discount") @db.Decimal(10, 2)
+  couponDiscount    Decimal  @default(0) @map("coupon_discount") @db.Decimal(10, 2)
+  otherDiscount     Decimal  @default(0) @map("other_discount") @db.Decimal(10, 2)
+  amountPaid        Decimal  @map("amount_paid") @db.Decimal(10, 2)
+  // true quando o desconto de carrinho foi repartido pelo sistema.
+  allocated         Boolean  @default(false)
+
+  store       Store       @relation(fields: [storeId], references: [id])
+  orderLaunch OrderLaunch @relation(fields: [orderLaunchId], references: [id], onDelete: Cascade)
+  product     Product?    @relation(fields: [productId], references: [id], onDelete: SetNull)
+  source      Source?     @relation(fields: [sourceId], references: [id], onDelete: SetNull)
+
+  @@index([orderLaunchId])
+  @@index([storeId])
+  @@index([productId])
+  @@index([sourceId])
+  @@map("order_launch_lines")
+}
+
+// ─── Utilizadores e registo ────────────────────────────────────────────────
+
+model User {
+  id          String    @id @default(uuid(7)) @db.Uuid
+  // null = suporte, com acesso a todas as lojas.
+  storeId     String?   @map("store_id") @db.Uuid
+  // Guardado sempre em minúsculas (CHECK na migration).
+  email       String    @unique
+  name        String
+  role        UserRole
+  active      Boolean   @default(true)
+  lastLoginAt DateTime? @map("last_login_at") @db.Timestamptz
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  store           Store?          @relation(fields: [storeId], references: [id])
+  importsUploaded Import[]        @relation("ImportUploadedBy")
+  importsReviewed Import[]        @relation("ImportReviewedBy")
+  importsUndone   Import[]        @relation("ImportUndoneBy")
+  changes         ProductChange[]
+  orderLaunches   OrderLaunch[]
+  auditLog        AuditLog[]
+
+  @@index([storeId])
+  @@map("users")
+}
+
+// Quem fez o quê: configuração, aprovações, preço fixo, encomendas e cada
+// visualização dos dados de um cliente. Nunca guarda dados pessoais de
+// clientes, só referências (ex.: número da encomenda).
+model AuditLog {
+  id         BigInt      @id @default(autoincrement())
+  storeId    String?     @map("store_id") @db.Uuid
+  userId     String?     @map("user_id") @db.Uuid
+  origin     ActorOrigin
+  action     String
+  entityType String      @map("entity_type")
+  entityId   String?     @map("entity_id")
+  before     Json?
+  after      Json?
+  createdAt  DateTime    @default(now()) @map("created_at") @db.Timestamptz
+
+  store Store? @relation(fields: [storeId], references: [id])
+  user  User?  @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([storeId, createdAt])
+  @@index([entityType, entityId])
+  @@index([userId])
+  @@map("audit_log")
 }

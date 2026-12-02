@@ -62,6 +62,23 @@ npm test
 npm run build
 ```
 
+Os testes de banco precisam de um PostgreSQL com as migrations aplicadas. Eles apagam os dados das tabelas, por isso use um banco só para testes:
+
+```bash
+DATABASE_URL=postgresql://localhost:5432/fourd_sync_test npx prisma migrate deploy
+DATABASE_URL=postgresql://localhost:5432/fourd_sync_test npm run test:db
+```
+
+## Modelo de dados
+
+O schema fica em `prisma/schema.prisma`. Nomes de tabelas e colunas são sempre em inglês, e toda tabela de negócio tem `store_id`. As restrições que o Prisma não declara (um só 4DCare por loja, formato do SKU, stock fixo, e-mails em minúsculas…) estão no fim do SQL da migration inicial.
+
+Para mudar o schema:
+
+```bash
+npx prisma migrate dev --name descricao_curta
+```
+
 ## Health checks
 
 - `GET /health/live`: o processo está de pé. Não consulta o banco nem o Redis.
