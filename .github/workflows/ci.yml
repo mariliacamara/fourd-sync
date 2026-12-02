@@ -10,6 +10,25 @@ jobs:
   build:
     runs-on: ubuntu-latest
 
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          # Sem senha: banco descartável, só acessível dentro do job.
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: fourd_sync_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://ci@localhost:5432/fourd_sync_test
+
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -21,4 +40,7 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: npm run test:ci
+      # Aplica as migrations do zero, como no deploy, e testa as restrições.
+      - run: npx prisma migrate deploy
+      - run: npm run test:db
       - run: npm run build

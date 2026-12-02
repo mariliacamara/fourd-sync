@@ -18,7 +18,8 @@
     "prepare": "husky",
     "prisma:generate": "prisma generate",
     "typecheck": "tsc --noEmit",
-    "dev:worker": "APP_ROLE=worker nest start --watch"
+    "dev:worker": "APP_ROLE=worker nest start --watch",
+    "test:db": "node --experimental-vm-modules --no-warnings node_modules/.bin/jest --config jest.db.config.js --ci"
   },
   "dependencies": {
     "@nestjs/bullmq": "^12.0.2",
