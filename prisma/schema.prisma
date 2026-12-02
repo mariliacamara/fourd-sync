@@ -1,0 +1,11 @@
+// Os modelos entram no PR 2. Nomes de tabelas e colunas sempre em inglês.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
